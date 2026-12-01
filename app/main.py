@@ -151,20 +151,44 @@ async def proxy_chat(request: Request):
     ai_body = {k: v for k, v in body.items() if k not in STRIP_FIELDS}
 
     # AI Core 모델별 reasoning_effort / tools 호환성 처리
-    # - reasoning 모델 (-sol 계열): tools 자체 미지원 → tools/tool_choice 제거, reasoning_effort 유지
-    # - non-reasoning 모델 (gpt-4.1, gpt-4o 등): reasoning_effort 미인식 → 필드 제거, tools 유지
+    # 검증된 동작:
+    #   gpt-6.1-sol (-sol/-terra/-luna): AI Core가 tools 요청을 모든 경우에 거부
+    #     → HTTP 400 "Function tools with reasoning_effort are not supported"
+    #     → reasoning_effort="none" 도 불가 ("none" 미지원, 허용값: low/medium/high/xhigh)
+    #   gpt-4.1, gpt-4o (non-reasoning): reasoning_effort 필드 미인식
+    #     → HTTP 400 "Unrecognized request argument supplied: reasoning_effort"
+    # 미검증 모델: 명시적으로 분류되지 않은 모델은 tools를 그대로 전달하고 AI Core 오류를 클라이언트에 반환
     REASONING_MODELS = {"gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}
+    NON_REASONING_MODELS = {"gpt-4.1", "gpt-4o", "gpt-4o-mini", "gpt-5", "gpt-5.5"}
     is_reasoning_model = any(r in model.lower() for r in REASONING_MODELS)
+    is_non_reasoning_model = any(r in model.lower() for r in NON_REASONING_MODELS)
 
     if is_reasoning_model:
         if "tools" in ai_body:
-            logger.info(f"[REQ] reasoning 모델({model}) → tools/tool_choice 제거 (tools 미지원)")
-            del ai_body["tools"]
-            ai_body.pop("tool_choice", None)
-    else:
+            # tools 조용히 삭제하지 않고 명시적 오류 반환 — 클라이언트가 모델 선택을 수정할 수 있도록
+            logger.warning(f"[REQ] reasoning 모델({model})에 tools 요청 → 명시적 거부 (AI Core 미지원)")
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": {
+                        "type": "unsupported_operation",
+                        "code": "tools_not_supported",
+                        "message": (
+                            f"Model '{model}' does not support function tools on SAP BTP AI Core. "
+                            f"Use a non-reasoning model (e.g. gpt-4.1) for tool calls. "
+                            f"AI Core error: 'Function tools with reasoning_effort are not supported'."
+                        ),
+                        "param": "tools",
+                    }
+                }
+            )
+    elif is_non_reasoning_model:
         if "reasoning_effort" in ai_body:
-            logger.info(f"[REQ] non-reasoning 모델({model}) → reasoning_effort 제거 (미인식 파라미터)")
+            logger.info(f"[REQ] non-reasoning 모델({model}) → reasoning_effort 제거 (AI Core 미인식 파라미터)")
             del ai_body["reasoning_effort"]
+    else:
+        # 미검증 모델: 변환 없이 그대로 전달, AI Core 오류는 클라이언트에 직접 반환
+        logger.info(f"[REQ] 미검증 모델({model}) → 변환 없이 그대로 전달")
 
     # GPT: max_tokens → max_completion_tokens 변환
     if "max_tokens" in ai_body:
