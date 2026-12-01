@@ -57,10 +57,12 @@ jobs:
 
       - name: Create ghcr image pull secret
         run: |
+          # GITHUB_TOKEN은 Actions 실행 후 만료됨 → 클러스터의 장기 pull secret으로 부적합
+          # GHCR_PAT (장기 PAT, write:packages scope)을 사용
           kubectl create secret docker-registry ghcr-secret \
             --docker-server=ghcr.io \
             --docker-username=${{ github.actor }} \
-            --docker-password=${{ secrets.GITHUB_TOKEN }} \
+            --docker-password=${{ secrets.GHCR_PAT }} \
             --dry-run=client -o yaml | kubectl apply -f -
 
       - name: Deploy with SHA-tagged image
