@@ -166,10 +166,12 @@ async def proxy_chat(request: Request):
     if is_reasoning_model:
         if "tools" in ai_body:
             # tools 조용히 삭제하지 않고 명시적 오류 반환 — 클라이언트가 모델 선택을 수정할 수 있도록
+            # OpenAI 호환 형식 {"error": {...}} 사용 — FastAPI HTTPException의 {"detail": {...}}는
+            # Hermes 등 OpenAI 클라이언트가 파싱하지 못해 generic 메시지로 표시됨
             logger.warning(f"[REQ] reasoning 모델({model})에 tools 요청 → 명시적 거부 (AI Core 미지원)")
-            raise HTTPException(
-                status_code=422,
-                detail={
+            return JSONResponse(
+                status_code=400,
+                content={
                     "error": {
                         "type": "unsupported_operation",
                         "code": "tools_not_supported",
