@@ -150,12 +150,21 @@ async def proxy_chat(request: Request):
     STRIP_FIELDS = {"model"}
     ai_body = {k: v for k, v in body.items() if k not in STRIP_FIELDS}
 
-    # gpt-6.1-sol 등 reasoning 모델: tools + reasoning_effort 조합 불가
-    # reasoning_effort가 있으면 tools 제거, 없으면 그대로
-    if "tools" in ai_body and "reasoning_effort" in ai_body:
-        logger.info(f"[REQ] tools+reasoning_effort 조합 불가 → tools 제거 (reasoning_effort={ai_body['reasoning_effort']})")
-        del ai_body["tools"]
-        ai_body.pop("tool_choice", None)
+    # AI Core 모델별 reasoning_effort / tools 호환성 처리
+    # - reasoning 모델 (-sol 계열): tools 자체 미지원 → tools/tool_choice 제거, reasoning_effort 유지
+    # - non-reasoning 모델 (gpt-4.1, gpt-4o 등): reasoning_effort 미인식 → 필드 제거, tools 유지
+    REASONING_MODELS = {"gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}
+    is_reasoning_model = any(r in model.lower() for r in REASONING_MODELS)
+
+    if is_reasoning_model:
+        if "tools" in ai_body:
+            logger.info(f"[REQ] reasoning 모델({model}) → tools/tool_choice 제거 (tools 미지원)")
+            del ai_body["tools"]
+            ai_body.pop("tool_choice", None)
+    else:
+        if "reasoning_effort" in ai_body:
+            logger.info(f"[REQ] non-reasoning 모델({model}) → reasoning_effort 제거 (미인식 파라미터)")
+            del ai_body["reasoning_effort"]
 
     # GPT: max_tokens → max_completion_tokens 변환
     if "max_tokens" in ai_body:
