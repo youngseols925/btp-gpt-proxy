@@ -24,6 +24,26 @@ AICORE_CLIENT_SECRET  = os.environ["AICORE_CLIENT_SECRET"]
 AICORE_BASE_URL       = os.environ["AICORE_BASE_URL"]
 AICORE_RESOURCE_GROUP = os.environ.get("AICORE_RESOURCE_GROUP", "default")
 
+# ── 프록시 API Key 인증 ───────────────────────────────────
+PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "")
+if not PROXY_API_KEY:
+    logger.warning("PROXY_API_KEY not set — proxy is open (no authentication)")
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    if request.url.path in ("/healthz",):
+        return await call_next(request)
+    if not PROXY_API_KEY:
+        return await call_next(request)
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer ") or auth_header[7:] != PROXY_API_KEY:
+        logger.warning(f"[AUTH] 401 Unauthorized — {request.method} {request.url.path}")
+        return JSONResponse(
+            status_code=401,
+            content={"error": {"type": "authentication_error", "message": "Invalid or missing API key"}},
+        )
+    return await call_next(request)
+
 # ── 모델 → Deployment ID 매핑 ────────────────────────────
 DEPLOYMENT_MAP = {
     "gpt-6.1-sol":   "df19ce85dd38db56",
@@ -44,7 +64,6 @@ def get_deployment_id(model: str) -> str:
     if not model:
         return DEFAULT_DEPLOYMENT
     m = model.lower()
-    # 정확히 매핑되는 키 우선 (긴 것부터)
     for key in sorted(DEPLOYMENT_MAP.keys(), key=len, reverse=True):
         if key in m:
             return DEPLOYMENT_MAP[key]
@@ -146,18 +165,9 @@ async def proxy_chat(request: Request):
 
     logger.info(f"[REQ] model={model} deployment={deployment} stream={stream} max_tokens={max_tokens} keys={list(body.keys())}")
 
-    # BTP AI Core는 model 필드 대신 deployment URL로 라우팅하므로 제거
     STRIP_FIELDS = {"model"}
     ai_body = {k: v for k, v in body.items() if k not in STRIP_FIELDS}
 
-    # AI Core 모델별 reasoning_effort / tools 호환성 처리
-    # 검증된 동작:
-    #   gpt-6.1-sol (-sol/-terra/-luna): AI Core가 tools 요청을 모든 경우에 거부
-    #     → HTTP 400 "Function tools with reasoning_effort are not supported"
-    #     → reasoning_effort="none" 도 불가 ("none" 미지원, 허용값: low/medium/high/xhigh)
-    #   gpt-4.1, gpt-4o (non-reasoning): reasoning_effort 필드 미인식
-    #     → HTTP 400 "Unrecognized request argument supplied: reasoning_effort"
-    # 미검증 모델: 명시적으로 분류되지 않은 모델은 tools를 그대로 전달하고 AI Core 오류를 클라이언트에 반환
     REASONING_MODELS = {"gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}
     NON_REASONING_MODELS = {"gpt-4.1", "gpt-4o", "gpt-4o-mini", "gpt-5", "gpt-5.5"}
     is_reasoning_model = any(r in model.lower() for r in REASONING_MODELS)
@@ -165,9 +175,6 @@ async def proxy_chat(request: Request):
 
     if is_reasoning_model:
         if "tools" in ai_body:
-            # tools 조용히 삭제하지 않고 명시적 오류 반환 — 클라이언트가 모델 선택을 수정할 수 있도록
-            # OpenAI 호환 형식 {"error": {...}} 사용 — FastAPI HTTPException의 {"detail": {...}}는
-            # Hermes 등 OpenAI 클라이언트가 파싱하지 못해 generic 메시지로 표시됨
             logger.warning(f"[REQ] reasoning 모델({model})에 tools 요청 → 명시적 거부 (AI Core 미지원)")
             return JSONResponse(
                 status_code=400,
@@ -189,10 +196,8 @@ async def proxy_chat(request: Request):
             logger.info(f"[REQ] non-reasoning 모델({model}) → reasoning_effort 제거 (AI Core 미인식 파라미터)")
             del ai_body["reasoning_effort"]
     else:
-        # 미검증 모델: 변환 없이 그대로 전달, AI Core 오류는 클라이언트에 직접 반환
         logger.info(f"[REQ] 미검증 모델({model}) → 변환 없이 그대로 전달")
 
-    # GPT: max_tokens → max_completion_tokens 변환
     if "max_tokens" in ai_body:
         ai_body["max_completion_tokens"] = ai_body.pop("max_tokens")
 
@@ -219,7 +224,6 @@ async def proxy_chat(request: Request):
         raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
     data = resp.json()
-    # model 필드를 요청한 모델명으로 덮어씌우기 (클라이언트 호환성)
     data["model"] = model
     usage = data.get("usage", {})
     logger.info(f"[RES] model={model} elapsed={elapsed:.2f}s "
@@ -258,7 +262,6 @@ async def _stream_chat(url, headers, body, model: str, start: float):
                     except Exception:
                         pass
                 yield f"{frame}\n\n"
-    # 버퍼 잔여 처리
     if buffer.strip():
         frame = buffer.strip()
         if frame == "data: [DONE]":
