@@ -4,7 +4,7 @@ OpenAI 클라이언트(Claude Code, Cursor 등)에서 SAP BTP AI Core의 GPT 모
 """
 import os, time, asyncio, json
 import httpx
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import StreamingResponse, JSONResponse
 
 import logging
@@ -24,25 +24,21 @@ AICORE_CLIENT_SECRET  = os.environ["AICORE_CLIENT_SECRET"]
 AICORE_BASE_URL       = os.environ["AICORE_BASE_URL"]
 AICORE_RESOURCE_GROUP = os.environ.get("AICORE_RESOURCE_GROUP", "default")
 
-# ── 프록시 API Key 인증 ───────────────────────────────────
+# ── 프록시 API Key 인증 (Depends — BaseHTTPMiddleware는 StreamingResponse 소비 버그 있음)
 PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "")
 if not PROXY_API_KEY:
     logger.warning("PROXY_API_KEY not set — proxy is open (no authentication)")
 
-@app.middleware("http")
-async def auth_middleware(request: Request, call_next):
-    if request.url.path in ("/healthz",):
-        return await call_next(request)
+async def verify_api_key(request: Request):
     if not PROXY_API_KEY:
-        return await call_next(request)
+        return
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer ") or auth_header[7:] != PROXY_API_KEY:
-        logger.warning(f"[AUTH] 401 Unauthorized — {request.method} {request.url.path}")
-        return JSONResponse(
+        logger.warning(f"[AUTH] 401 — {request.method} {request.url.path}")
+        raise HTTPException(
             status_code=401,
-            content={"error": {"type": "authentication_error", "message": "Invalid or missing API key"}},
+            detail={"error": {"type": "authentication_error", "message": "Invalid or missing API key"}},
         )
-    return await call_next(request)
 
 # ── 모델 → Deployment ID 매핑 ────────────────────────────
 DEPLOYMENT_MAP = {
@@ -77,7 +73,7 @@ async def startup():
     global _http_client
     _http_client = httpx.AsyncClient(
         timeout=600,
-        http2=True,
+        http2=False,  # AI Core Bedrock streaming requires HTTP/1.1
         limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
     )
 
@@ -150,7 +146,7 @@ def list_models():
     }
 
 # ── Chat Completions 프록시 ───────────────────────────────
-@app.post("/v1/chat/completions")
+@app.post("/v1/chat/completions", dependencies=[Depends(verify_api_key)])
 async def proxy_chat(request: Request):
     start = time.time()
     try:
@@ -163,40 +159,29 @@ async def proxy_chat(request: Request):
     stream     = body.get("stream", False)
     max_tokens = body.get("max_tokens", "?")
 
-    logger.info(f"[REQ] model={model} deployment={deployment} stream={stream} max_tokens={max_tokens} keys={list(body.keys())}")
+    logger.info(f"[REQ] model={model} deployment={deployment} stream={stream} max_tokens={max_tokens}")
 
     STRIP_FIELDS = {"model"}
     ai_body = {k: v for k, v in body.items() if k not in STRIP_FIELDS}
 
     REASONING_MODELS = {"gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}
     NON_REASONING_MODELS = {"gpt-4.1", "gpt-4o", "gpt-4o-mini", "gpt-5", "gpt-5.5"}
-    is_reasoning_model = any(r in model.lower() for r in REASONING_MODELS)
-    is_non_reasoning_model = any(r in model.lower() for r in NON_REASONING_MODELS)
+    is_reasoning = any(r in model.lower() for r in REASONING_MODELS)
+    is_non_reasoning = any(r in model.lower() for r in NON_REASONING_MODELS)
 
-    if is_reasoning_model:
-        if "tools" in ai_body:
-            logger.warning(f"[REQ] reasoning 모델({model})에 tools 요청 → 명시적 거부 (AI Core 미지원)")
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": {
-                        "type": "unsupported_operation",
-                        "code": "tools_not_supported",
-                        "message": (
-                            f"Model '{model}' does not support function tools on SAP BTP AI Core. "
-                            f"Use a non-reasoning model (e.g. gpt-4.1) for tool calls. "
-                            f"AI Core error: 'Function tools with reasoning_effort are not supported'."
-                        ),
-                        "param": "tools",
-                    }
-                }
-            )
-    elif is_non_reasoning_model:
-        if "reasoning_effort" in ai_body:
-            logger.info(f"[REQ] non-reasoning 모델({model}) → reasoning_effort 제거 (AI Core 미인식 파라미터)")
-            del ai_body["reasoning_effort"]
-    else:
-        logger.info(f"[REQ] 미검증 모델({model}) → 변환 없이 그대로 전달")
+    if is_reasoning and "tools" in ai_body:
+        logger.warning(f"[REQ] reasoning 모델({model})에 tools 요청 → 거부")
+        return JSONResponse(status_code=400, content={
+            "error": {
+                "type": "unsupported_operation",
+                "code": "tools_not_supported",
+                "message": f"Model '{model}' does not support function tools on SAP BTP AI Core. Use gpt-4.1 for tool calls.",
+                "param": "tools",
+            }
+        })
+
+    if is_non_reasoning and "reasoning_effort" in ai_body:
+        del ai_body["reasoning_effort"]
 
     if "max_tokens" in ai_body:
         ai_body["max_completion_tokens"] = ai_body.pop("max_tokens")
@@ -214,6 +199,11 @@ async def proxy_chat(request: Request):
         return StreamingResponse(
             _stream_chat(url, headers, ai_body, model, start),
             media_type="text/event-stream",
+            headers={
+                "X-Accel-Buffering": "no",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+            },
         )
 
     resp = await _http_client.post(url, headers=headers, json=ai_body)
@@ -237,7 +227,7 @@ async def _stream_chat(url, headers, body, model: str, start: float):
     async with _http_client.stream("POST", url, headers=headers, json=body) as resp:
         if resp.status_code != 200:
             err_body = await resp.aread()
-            logger.error(f"[STREAM ERR] status={resp.status_code} body={err_body.decode()[:500]} request_body={json.dumps(body)[:500]}")
+            logger.error(f"[STREAM ERR] status={resp.status_code} body={err_body.decode()[:500]}")
             return
         async for chunk in resp.aiter_text():
             if first_chunk:
@@ -254,8 +244,7 @@ async def _stream_chat(url, headers, body, model: str, start: float):
                     continue
                 if frame.startswith("data:"):
                     try:
-                        data_str = frame[5:].strip()
-                        parsed = json.loads(data_str)
+                        parsed = json.loads(frame[5:].strip())
                         parsed["model"] = model
                         yield f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"
                         continue
